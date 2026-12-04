@@ -1,5 +1,5 @@
 """
-run_experiments.py  (v3 - multi-backbone)
+run_experiments.py  (v4 - multi-backbone + revision options)
 
 Same cross-dataset design as before, now looped over several backbones so you can
 show whether the domain gap is architecture-independent.
@@ -13,6 +13,19 @@ Everything else is unchanged:
   * multiple seeds
   * full metric suite (accuracy, P/R/F1 macro+weighted, per-class, confusion)
   * checkpoint / resume (now keyed by MODEL too)
+
+Revision options (reviewer round 1)
+-----------------------------------
+  --seeds 32 34 36      extra training seeds. The fold assignment is fixed by --fold-seed
+                        (default 32), so every seed uses the SAME folds and the seed-to-seed
+                        spread isolates initialisation / data-order variance. Seed 32 with
+                        fold-seed 32 reproduces the original submission cell for cell.
+  --targets dhan_shomadhan
+                        only run cells whose evaluation set is this dataset: in-domain on it
+                        and transfer INTO it. Cheap way to add seeds for the small DHA cells.
+  --save-adapted        save the adapted weights of every 100%-budget head/encoder/full cell
+                        to results/ckpt/ (used by analyze_features.py).
+  --save-indomain       save the in-domain (target-only) weights of every fold.
 
 COMPUTE WARNING
 ---------------
@@ -68,7 +81,8 @@ MODELS = ["vit", "convnext_tiny", "convnext_large",
 # Add more names here if you want their curves too.
 FULL_SWEEP_MODELS = {"segformer_v0"}
 
-SEEDS = [32]                      # single seed; error bars are fold-only (5 per number)
+SEEDS = [32]                      # training seeds; the submission used [32] only
+FOLD_SEED = 32                    # seed of the fold assignment (kept fixed across SEEDS)
 BUDGETS = [0.01, 0.05, 0.10, 0.25, 0.50, 1.00]
 N_FOLDS = 5
 FOLDS = list(range(N_FOLDS))
@@ -193,6 +207,13 @@ def append_row(path, row):
         w.writerow(row)
 
 
+def indomain_ckpt(mname, ds, fold, seed):
+    return CKPT / f"indomain_{mname}_{ds}_f{fold}_seed{seed}.pt"
+
+def adapted_ckpt(mname, src, tgt, mode, fold, seed):
+    return CKPT / f"adapt_{mname}_{src}-to-{tgt}_{mode}_f{fold}_seed{seed}.pt"
+
+
 # ----------------------------------------------------------------------------
 # training units  (model-aware)
 # ----------------------------------------------------------------------------
@@ -258,13 +279,16 @@ def budgets_for(mname):
     return BUDGETS if mname in FULL_SWEEP_MODELS else [1.00]
 
 
-def main(models=None, full_sweep=False, budgets=None):
-    global MODELS, BUDGETS, FULL_SWEEP_MODELS
+def main(models=None, full_sweep=False, budgets=None, seeds=None, targets=None,
+         fold_seed=FOLD_SEED, save_adapted=False, save_indomain=False):
+    global MODELS, BUDGETS, FULL_SWEEP_MODELS, SEEDS
     if models:
         bad = [m for m in models if m not in ALL_MODELS]
         if bad:
             raise SystemExit(f"unknown model(s) {bad}. options: {ALL_MODELS}")
         MODELS = models
+    if seeds:
+        SEEDS = [int(s) for s in seeds]
     if budgets:                       # explicit budget list -> sweep for these models
         BUDGETS = budgets
         FULL_SWEEP_MODELS = set(MODELS)
@@ -272,6 +296,14 @@ def main(models=None, full_sweep=False, budgets=None):
         FULL_SWEEP_MODELS = set(MODELS)
     else:                             # 100% only (architecture comparison)
         FULL_SWEEP_MODELS = set()
+
+    # which evaluation sets to run (revision: --targets restricts to the DHA cells etc.)
+    tgt_sets = set(targets) if targets else {A, B}
+    bad = tgt_sets - {A, B}
+    if bad:
+        raise SystemExit(f"unknown target dataset(s) {sorted(bad)}. options: {[A, B]}")
+    directions = [(s, t) for (s, t) in TRANSFER if t in tgt_sets]
+    sources_needed = [s for s, _ in directions]
 
     from models import model_info
     OUT.mkdir(exist_ok=True); CKPT.mkdir(parents=True, exist_ok=True)
@@ -283,18 +315,20 @@ def main(models=None, full_sweep=False, budgets=None):
     n = 0
     for mname in MODELS:
         nb = len(budgets_for(mname))
-        n += len(SEEDS) * len(FOLDS) * 2                       # in-domain
-        n += len(SEEDS) * 2                                    # source
-        n += len(SEEDS) * len(FOLDS) * 2 * 3 * nb              # adaptations
+        n += len(SEEDS) * len(FOLDS) * len(tgt_sets)                 # in-domain
+        n += len(SEEDS) * len(sources_needed)                        # source
+        n += len(SEEDS) * len(FOLDS) * len(directions) * 3 * nb      # adaptations
     print(f"device: {'cuda' if torch.cuda.is_available() else 'cpu'}")
     print(f"models={MODELS}")
     print(f"full-sweep models={sorted(FULL_SWEEP_MODELS) or '(none: 100% budget only)'}")
-    print(f"seeds={SEEDS} folds={FOLDS} budgets={BUDGETS}")
+    print(f"seeds={SEEDS} fold-seed={fold_seed} folds={FOLDS} budgets={BUDGETS}")
+    print(f"targets={sorted(tgt_sets)} directions={[f'{s}->{t}' for s, t in directions]}")
     print(f"planned trainings across all models: ~{n}  (finished cells skipped)")
     print(f"output: {OUT}/<model>/   ({len(done)} cells already recorded)\n")
 
     t0 = time.time()
-    folds = {ds: {s: build_folds(DATA[ds], s) for s in SEEDS} for ds in (A, B)}
+    # one fold assignment per dataset, shared by all seeds (fold_seed=32 == submission)
+    folds = {ds: build_folds(DATA[ds], fold_seed) for ds in (A, B)}
 
     def emit(mname, direction, regime, budget, fold, seed, y, p, n_used):
         agg, pc, cm = metrics(y, p)
@@ -322,28 +356,32 @@ def main(models=None, full_sweep=False, budgets=None):
 
             # ---------- in-domain CV ceilings ----------
             for ds in (A, B):
+                if ds not in tgt_sets:
+                    continue
                 for k in FOLDS:
                     if key(mname, f"{ds}->{ds}", "in_domain", 1.0, k, seed) in done:
                         continue
-                    tr, vl, te = split_for_fold(DATA[ds], folds[ds][seed], k)
+                    tr, vl, te = split_for_fold(DATA[ds], folds[ds], k)
                     no_leak(tr, ("val", vl), ("test", te))
                     set_seed(seed)
                     model, _ = train_from_scratch(mname, tr, vl, ds)
                     y, p = predict(model, make_loader(te, False, batch_size=batch_for(mname, ds)))
                     emit(mname, f"{ds}->{ds}", "in_domain", 1.0, k, seed, y, p, len(tr))
+                    if save_indomain:
+                        torch.save(model.state_dict(), indomain_ckpt(mname, ds, k, seed))
                     del model; torch.cuda.empty_cache()
 
             # ---------- source models ----------
             state = {}
-            for ds in (A, B):
+            for ds in sources_needed:
                 print(f"  source model: {mname} on {ds}")
-                state[ds] = source_model(mname, DATA[ds], folds[ds][seed], ds, seed)
+                state[ds] = source_model(mname, DATA[ds], folds[ds], ds, seed)
 
             # ---------- transfer ----------
-            for src, tgt in TRANSFER:
+            for src, tgt in directions:
                 direction = f"{src}->{tgt}"
                 for k in FOLDS:
-                    tr_pool, vl, te = split_for_fold(DATA[tgt], folds[tgt][seed], k)
+                    tr_pool, vl, te = split_for_fold(DATA[tgt], folds[tgt], k)
                     te_loader = make_loader(te, False, batch_size=batch_for(mname, tgt))
 
                     if key(mname, direction, "zero_shot", 0.0, k, seed) not in done:
@@ -370,6 +408,8 @@ def main(models=None, full_sweep=False, budgets=None):
                             m = adapt(mname, state[src], sub, vl, tgt, mode, seed)
                             y, p = predict(m, te_loader)
                             emit(mname, direction, f"ft_{mode}", budget, k, seed, y, p, len(sub))
+                            if save_adapted and float(budget) == 1.0:
+                                torch.save(m.state_dict(), adapted_ckpt(mname, src, tgt, mode, k, seed))
                             del m; torch.cuda.empty_cache()
 
     summarize(OUT)
@@ -420,5 +460,17 @@ if __name__ == "__main__":
                     help="run all 6 budgets (few-shot curve). default: 100%% only")
     ap.add_argument("--budgets", nargs="+", type=float, default=None,
                     help="custom budgets, e.g. --budgets 0.01 0.05 0.1 0.25 0.5 1.0")
+    ap.add_argument("--seeds", nargs="+", type=int, default=None,
+                    help="training seeds (default: 32). e.g. --seeds 32 34 36")
+    ap.add_argument("--fold-seed", type=int, default=FOLD_SEED,
+                    help="seed of the fold assignment, shared by all training seeds (default 32)")
+    ap.add_argument("--targets", nargs="+", default=None,
+                    help=f"only cells evaluated on these datasets, e.g. --targets {A}")
+    ap.add_argument("--save-adapted", action="store_true",
+                    help="save adapted weights of the 100%% cells to results/ckpt/")
+    ap.add_argument("--save-indomain", action="store_true",
+                    help="save in-domain (target-only) weights of every fold to results/ckpt/")
     a = ap.parse_args()
-    main(models=a.models, full_sweep=a.full_sweep, budgets=a.budgets)
+    main(models=a.models, full_sweep=a.full_sweep, budgets=a.budgets, seeds=a.seeds,
+         targets=a.targets, fold_seed=a.fold_seed,
+         save_adapted=a.save_adapted, save_indomain=a.save_indomain)

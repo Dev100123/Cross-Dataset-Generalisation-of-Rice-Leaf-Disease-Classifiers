@@ -296,6 +296,46 @@ def fig_confusion(df, model):
     print(f"  fig_confusion_{model}.pdf")
 
 
+def table_fewshot_repeats():
+    """Revision (reviewer point 7): repeated draws + budget-matched validation, from
+    results/<model>/fewshot_repeats.csv written by run_fewshot_repeats.py."""
+    def ms(s):
+        return "--" if len(s) == 0 else f"{s.mean():.3f}$\\pm${s.std(ddof=0):.3f}"
+    for csv_path in sorted(RESULTS.glob("*/fewshot_repeats.csv")):
+        mn = csv_path.parent.name
+        rep = pd.read_csv(csv_path)
+        rep["budget"] = rep["budget"].astype(float)
+        L = ["% requires \\usepackage{booktabs}",
+             "\\begin{table}[t]\\centering\\small",
+             f"\\caption{{Sensitivity of the label-efficiency curve of {MODEL_NICE.get(mn, mn)} to the random "
+             "draw of the labelled subset and to the model-selection protocol (macro-F1, mean$\\pm$std over "
+             "folds$\\times$draws). Draw SD = standard deviation across draws of the fold mean. Full val.: "
+             "early stopping on the full validation fold (submission protocol); matched val.: validation fold "
+             "subsampled with the same budget and rules as the training subset.}",
+             f"\\label{{tab:fewshot_repeats_{mn}}}",
+             "\\begin{tabular}{llrrccc}", "\\toprule",
+             "Direction & Budget (regime) & $n_{\\mathrm{train}}$ & Draws & Full val. & Draw SD & Matched val. \\\\",
+             "\\midrule"]
+        for d, ind, nice in PAIRS:
+            sub = rep[rep.direction == d]
+            if sub.empty:
+                continue
+            for regime in sorted(sub.regime.unique()):
+                for b in sorted(sub.loc[sub.regime == regime, "budget"].unique()):
+                    cell_ = sub[(sub.regime == regime) & np.isclose(sub.budget, b)]
+                    full = cell_[cell_.val_mode == "full"]; matched = cell_[cell_.val_mode == "matched"]
+                    fm = full.groupby("draw")["f1_macro"].mean()
+                    draw_sd = f"{fm.std(ddof=0):.3f}" if len(fm) > 1 else "--"
+                    L.append(f"{nice} & {int(round(b * 100))}\\% ({regime[3:]}) & "
+                             f"{cell_['n_train_used'].mean():.0f} & {cell_['draw'].nunique()} & "
+                             f"{ms(full['f1_macro'])} & {draw_sd} & {ms(matched['f1_macro'])} \\\\")
+            L.append("\\midrule")
+        L[-1] = "\\bottomrule"
+        L += ["\\end{tabular}", "\\end{table}"]
+        (OUT / f"table_fewshot_repeats_{mn}.tex").write_text("\n".join(L), encoding="utf-8")
+        print(f"  table_fewshot_repeats_{mn}.tex")
+
+
 def summary_md(df, info):
     L = ["# Results summary", ""]
     L.append("| Model | Params | ZS B→A | ZS A→B | FT B→A | FT A→B | ceil A | ceil B |")
@@ -328,6 +368,7 @@ def main():
     fig_arch_bars(df)
     fig_size_vs_perf(df, info)
     fig_fewshot(df)
+    table_fewshot_repeats()
     for mn in models_present(df):
         table_metrics(df, mn)
     # confusion for the reference model if present, else the first

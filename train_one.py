@@ -11,7 +11,8 @@ This is the architecture-comparison run. Do it once per model:
     python train_one.py segformer_v5
 
 Results go to results/<model>/  (resume-aware: safe to kill and re-run).
-Seeds (32,34,36) and 5-fold CV are applied automatically.
+Seed 32 and 5-fold CV are applied automatically; add training seeds with
+    python run_experiments.py --models <model> --seeds 32 34 36
 """
 
 import sys

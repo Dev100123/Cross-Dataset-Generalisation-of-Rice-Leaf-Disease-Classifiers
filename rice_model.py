@@ -106,6 +106,13 @@ def fit(model, train_loader, val_loader, epochs=30, lr=1e-3, wd=1e-4,
 
     best_f1, best_state, bad = -1.0, copy.deepcopy(model.state_dict()), 0
 
+    # The validation transform is deterministic, so decode the validation images
+    # once and reuse the tensors in every epoch instead of re-reading the JPEGs
+    # from disk each time (same tensors, same predictions; on Windows the
+    # per-epoch decode dominated the runtime of the small-budget runs).
+    val_batches = [(x, y) for x, y in val_loader]
+    val_loader = None            # releases the loader's worker processes
+
     for ep in range(epochs):
         model.train()
         tot = 0.0
@@ -121,7 +128,7 @@ def fit(model, train_loader, val_loader, epochs=30, lr=1e-3, wd=1e-4,
             tot += loss.item() * x.size(0)
         sched.step()
 
-        vm = evaluate(model, val_loader)
+        vm = evaluate(model, val_batches)
         if verbose:
             print(f"    ep {ep+1:02d}/{epochs} loss={tot/len(train_loader.dataset):.4f} "
                   f"val_f1={vm['macro_f1']:.4f}")

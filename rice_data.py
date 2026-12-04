@@ -13,6 +13,7 @@ Every split is cluster-safe: the same leaf never crosses train/val/test.
 """
 
 import csv
+import os
 import random
 from collections import defaultdict
 from pathlib import Path
@@ -22,7 +23,9 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-MANIFEST = Path(r"/ibiscostorage/rchandraghosh/genera/prepared_cv/manifest.csv")
+# manifest written by prep_rice_cv.py; override with the RICE_MANIFEST environment variable
+MANIFEST = Path(os.environ.get("RICE_MANIFEST",
+                               r"C:/Users/rajib/Desktop/dataset/prepared_cv/manifest.csv"))
 
 CLASSES = ["brown_spot", "blast", "leaf_scald", "sheath_blight"]
 CLS2IDX = {c: i for i, c in enumerate(CLASSES)}
@@ -30,7 +33,9 @@ CLS2IDX = {c: i for i, c in enumerate(CLASSES)}
 N_FOLDS = 5
 IMG_SIZE = 224
 BATCH_SIZE = 32
-NUM_WORKERS = 4          # set to 0 if the Windows DataLoader hangs
+NUM_WORKERS = int(os.environ.get("RICE_NUM_WORKERS", 4))   # DataLoader workers; set RICE_NUM_WORKERS=0
+                                                            # on Windows for small training sets (per-epoch
+                                                            # worker spawn otherwise dominates the run time)
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -140,6 +145,7 @@ def make_loader(rows, train, batch_size=BATCH_SIZE, workers=NUM_WORKERS):
         RiceDataset(rows, TRAIN_TF if train else EVAL_TF),
         batch_size=batch_size, shuffle=train,
         num_workers=workers, pin_memory=torch.cuda.is_available(),
+        persistent_workers=(workers > 0),          # keep workers alive across epochs
         drop_last=(train and len(rows) > batch_size),
     )
 
